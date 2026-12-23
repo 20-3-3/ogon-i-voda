@@ -1477,7 +1477,11 @@ function mpToHost(type,data){if(T.isHost)mpNetMsg(type,data,T.me);else if(NET)NE
 function mpBc(type,data){mpNetSend(type,data);mpNetMsg(type,data,T.me)} // хост: всем и себе
 function mpToSlot(slot,type,data){if(slot===T.me)mpNetMsg(type,data,T.me);else if(NET)NET.sendTo(type,data,slot)}
 function mpNetMsg(type,data,from){
-  if(!T||T.mode!=='net')return;
+  if(!T||T.mode!=='net'||!T.players.some(p=>p.slot===from))return;
+  if(from!==T.hostSlot && !['d','snap','ns','ch','sv','gu'].includes(type))return;
+  if(type!=='ns' && (!data||typeof data!=='object'))return;
+  if(type==='d' && (!Array.isArray(data)||!data.every(Array.isArray)))return;
+  if(type==='snap' && (!Array.isArray(data.s)||!data.s.every(x=>Array.isArray(x)&&Array.isArray(x[2]))))return;
   if(type==='d'){if(from!==T.me&&R&&from===R.d)mpEnqueue(data);return}
   if(type==='ns'){if(T.isHost)mpSendSync(from);return}
   if(type==='ns2'){mpSendSnap(data.to);return}

@@ -2469,6 +2469,10 @@ function partyCheckGo(){
 }
 function partyMsg(type,d,from){
   if(!party||!d&&type!=='menu')return;
+  if(from!==0 && type!=='ready' && type!=='fin')return;
+  if(type==='track' && (!Number.isInteger(d.level)||d.level<1||d.level>NLV))return;
+  if(type==='rd' && !Array.isArray(d.r))return;
+  if(type==='fin' && (!Number.isFinite(d.t)||d.t<0))return;
   if(type==='track'&&from===0&&!Party.isHost){if(screen==='race'&&phase==='run'&&party.ep===d.ep)return;applyTrack(d.level,d.ep)}
   else if(type==='rd'&&d.ep===party.ep){party.ready=new Set(d.r);if(screen==='stage')renderPartyStage()}
   else if(type==='ready'&&Party.isHost&&d.ep===party.ep){party.ready.add(from);Party.send('rd',{ep:party.ep,r:[...party.ready]});if(screen==='stage')renderPartyStage();partyCheckGo()}

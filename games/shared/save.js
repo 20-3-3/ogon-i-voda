@@ -1,10 +1,21 @@
 // ===== Progress save / load for all games at once =====
 // All games live on one site (one origin), so their progress is in the same localStorage.
-// "Save" packs every key into a short code and a link (…/games/#save=CODE). Opening that link in another
+// "Save" packs game progress and preferences into a short code and a link (…/games/#save=CODE). Opening that link in another
 // browser or on another phone (or scanning its QR with the camera) offers to load the progress there.
 // Before loading, the current progress on this device is kept as a backup that can be restored.
 (function () {
-  const BACKUP = 'save.backup', SKIP = new Set([BACKUP]);
+  const BACKUP = 'save.backup';
+  // Share progress only. Session tokens, live matches and other apps on this origin stay on this device.
+  const keys = new Set([
+    'fw.un', 'fw.best', 'fw.unE', 'fw.bestE', 'fw.snd', 'fw.fx', 'fw.el2',
+    'mb:prog', 'mb:loss', 'mb:sel', 'mb:mute', 'mb:mp', 'skin.style', 'skin.color',
+    'artilleriya_v1', 'artilleriya_hints', 'skin.artilleriya', 'skin.artilleriya.p2', 'skin.artilleriya.set',
+    'zabeg.v1', 'skin.zabeg', 'risuy.v1', 'risuy.mp', 'skin.risuy',
+  ]);
+  const gameKey = k => keys.has(k) || /^skin\.fw\.[a-z0-9_-]+$/i.test(k);
+  function progress(data) {
+    return Object.fromEntries(Object.entries(data).filter(([k, v]) => gameKey(k) && typeof v === 'string'));
+  }
   const $ = (s) => document.querySelector(s);
   const b64u = {
     enc(bytes) { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
@@ -28,15 +39,17 @@
     if (code[0] === 'z') { if (!window.DecompressionStream) throw new Error('old'); bytes = await pipe(bytes, DecompressionStream, 'deflate-raw'); }
     else if (code[0] !== 'j') throw new Error('fmt');
     const o = JSON.parse(new TextDecoder().decode(bytes));
-    if (!o || o.v !== 1 || typeof o.d !== 'object') throw new Error('fmt');
+    if (!o || o.v !== 1 || !o.d || typeof o.d !== 'object') throw new Error('fmt');
+    o.d = progress(o.d);
+    if (!Object.keys(o.d).length) throw new Error('empty');
     return o;
   }
   function collect() {
     const d = {};
-    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (!SKIP.has(k)) d[k] = localStorage.getItem(k); } } catch (e) {}
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (gameKey(k)) d[k] = localStorage.getItem(k); } } catch (e) {}
     return { v: 1, t: Date.now(), d };
   }
-  const GAMES = [['fw.', 'Огонь и Вода'], ['morskoy', 'Морской бой'], ['zabeg', 'Призрачный забег'], ['artiller', 'Артиллерия'], ['risuy', 'Рисуй-угадай']];
+  const GAMES = [['fw.', 'Огонь и Вода'], ['mb:', 'Морской бой'], ['zabeg', 'Призрачный забег'], ['artiller', 'Артиллерия'], ['risuy', 'Рисуй-угадай']];
   function gamesIn(d) {
     const ks = Object.keys(d).join('\n').toLowerCase();
     const names = GAMES.filter(([p]) => ks.includes(p)).map(([, n]) => n);
@@ -102,8 +115,8 @@
     $('#svUndo').onclick = () => {
       let b; try { b = JSON.parse(localStorage.getItem(BACKUP)); } catch (e) {}
       if (!b || !b.d) return;
-      try { const keep = new Set(Object.keys(b.d)); for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (!keep.has(k) && k !== BACKUP) localStorage.removeItem(k); } } catch (e) {}
-      for (const k in b.d) { try { localStorage.setItem(k, b.d[k]); } catch (e) {} }
+      try { const keep = new Set(Object.keys(b.d)); for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (gameKey(k) && !keep.has(k)) localStorage.removeItem(k); } } catch (e) {}
+      for (const k in progress(b.d)) { try { localStorage.setItem(k, b.d[k]); } catch (e) {} }
       try { localStorage.removeItem(BACKUP); } catch (e) {}
       refreshUndo(); toast('Вернул прогресс, который был до загрузки');
     };

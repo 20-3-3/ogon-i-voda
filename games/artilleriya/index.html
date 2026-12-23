@@ -2039,9 +2039,9 @@ function mpMsg(type,d,from){
   if(type==='shot'){
     if(M.phase==='aim'&&d&&d.n===M.n&&d.s===M.cu&&M.slotTank[from]===d.s)beginPlayback(d);
     else if(d&&d.n>M.n&&!Party.isHost)Party.send('needSync',null,0);
-  }else if(type==='skip'){if(d&&d.n===M.n&&M.phase==='aim')mpSkipLocal();}
+  }else if(type==='skip'){if(from===0&&d&&d.n===M.n&&M.phase==='aim')mpSkipLocal();}
   else if(type==='needSync'&&Party.isHost)Party.send('sync',{n:M.n,log:M.log},from);
-  else if(type==='sync'&&d&&d.log)mpReplay(d.log);
+  else if(type==='sync'&&from===0&&d&&Array.isArray(d.log))mpReplay(d.log);
 }
 function mpSkipLocal(){M.log.push({skip:1,n:M.n});advanceTurn();M.phase='aim';M.bot=null;turnBanner();hudUpdate();syncUI();publishAim(true);}
 // мгновенно применяет записи выстрелов (возврат в игру): рельеф, танки, патроны, урон

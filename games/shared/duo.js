@@ -187,7 +187,7 @@
   setInterval(() => {
     if (!code) return;
     sendState();
-    if (linked && Date.now() - partnerLast > (localMode ? 6000 : 9000)) { linked = false; partner = null; state = localMode ? 'nearby-lost' : (isHost ? 'hosting' : 'lost'); if (localMode) localLost(); ui(); call(H.loss); }
+    if (linked && Date.now() - partnerLast > (localMode ? 30000 : 15000)) { linked = false; partner = null; state = localMode ? 'nearby-lost' : (isHost ? 'hosting' : 'lost'); if (localMode) localLost(); ui(); call(H.loss); }
   }, 1500);
 
   // ---------- minimal MQTT 3.1.1 client over WebSocket (no library needed) ----------
@@ -414,9 +414,10 @@
   };
   async function zip(text) {
     const raw = new TextEncoder().encode(text);
-    if (typeof CompressionStream === 'undefined') return 'r' + b64u.enc(raw);
-    const buf = await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer();
-    return 'z' + b64u.enc(new Uint8Array(buf));
+    try {
+      const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+      return 'z' + b64u.enc(new Uint8Array(await new Response(stream).arrayBuffer()));
+    } catch (e) { return 'r' + b64u.enc(raw); }
   }
   async function unzip(s) {
     const kind = s[0], bytes = b64u.dec(s.slice(1));
@@ -426,13 +427,14 @@
   }
   // keep only what a data-channel connection needs: smaller QR codes
   function slimSdp(sdp) {
-    return sdp.split(/\r?\n/).filter(l => l && !/^a=candidate:.* tcp /i.test(l) && !/^a=extmap/.test(l) && !/^a=msid-semantic/.test(l)).join('\r\n') + '\r\n';
+    return sdp.split(/\r?\n/).filter(l => l && !/^a=extmap/.test(l) && !/^a=msid-semantic/.test(l)).join('\r\n') + '\r\n';
   }
   async function packSignal(kind, desc) { return 'D2' + kind + (await zip(JSON.stringify({ g: game, c: code, s: slimSdp(desc.sdp) }))); }
   async function unpackSignal(text) {
     text = String(text || '').trim();
     const i = text.indexOf('D2'); if (i < 0) throw new Error('bad');
     text = text.slice(i).split(/\s/)[0];
+    if (text.length > 8192) throw new Error('bad');
     const kind = text[2], body = JSON.parse(await unzip(text.slice(3)));
     if (!body || typeof body.s !== 'string') throw new Error('bad');
     return { kind, game: body.g, code: body.c, sdp: body.s };
@@ -465,14 +467,20 @@
     stopAll(); localMode = true; isHost = true; L.role = 'host';
     code = keepCode && old ? old : 'n' + Math.random().toString(36).slice(2, 8);
     state = 'nearby-offer'; error = ''; diag.rtc = 'рядом: готовлю код'; diag.mq = 'не нужен'; view = 'n-offer'; ui();
-    const pc = L.pc = newPc();
-    wireChannel(pc.createDataChannel('duo', { ordered: false, maxRetransmits: 0 }));
-    wireChannel(pc.createDataChannel('duo-safe', { ordered: true }));
-    await pc.setLocalDescription(await pc.createOffer());
-    await gatherDone(pc, 2500);
-    if (pc !== L.pc) return;
-    L.offer = await packSignal('o', pc.localDescription);
-    diag.rtc = 'рядом: жду ответ'; drawQr(L.offer); ui();
+    try {
+      const pc = L.pc = newPc();
+      wireChannel(pc.createDataChannel('duo', { ordered: false, maxRetransmits: 0 }));
+      wireChannel(pc.createDataChannel('duo-safe', { ordered: true }));
+      await pc.setLocalDescription(await pc.createOffer());
+      await gatherDone(pc, 5000);
+      if (!/^a=candidate:/m.test(pc.localDescription.sdp)) throw new Error();
+      if (pc !== L.pc) return;
+      L.offer = await packSignal('o', pc.localDescription);
+      diag.rtc = 'рядом: жду ответ'; drawQr(L.offer); ui();
+    } catch (e) {
+      error = 'Нет прямого соединения. Проверьте общую сеть Wi-Fi и разрешение на доступ к локальной сети.';
+      view = 'n-choose'; ui();
+    }
   }
   async function localGuestFromOffer(text) {
     let sig;
@@ -481,14 +489,20 @@
     if (sig.game && sig.game !== game) { error = 'Этот код от другой игры. Откройте одну и ту же игру на обоих телефонах.'; ui(); return; }
     stopAll(); localMode = true; isHost = false; L.role = 'guest'; code = sig.code; error = '';
     state = 'nearby-answer'; diag.rtc = 'рядом: готовлю ответ'; diag.mq = 'не нужен'; view = 'n-answer'; ui();
-    const pc = L.pc = newPc();
-    pc.ondatachannel = (e) => wireChannel(e.channel);
-    await pc.setRemoteDescription({ type: 'offer', sdp: sig.sdp });
-    await pc.setLocalDescription(await pc.createAnswer());
-    await gatherDone(pc, 2500);
-    if (pc !== L.pc) return;
-    const ans = await packSignal('a', pc.localDescription);
-    diag.rtc = 'рядом: покажите ответ партнёру'; drawQr(ans); L.answer = ans; ui();
+    try {
+      const pc = L.pc = newPc();
+      pc.ondatachannel = (e) => wireChannel(e.channel);
+      await pc.setRemoteDescription({ type: 'offer', sdp: sig.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await gatherDone(pc, 5000);
+      if (!/^a=candidate:/m.test(pc.localDescription.sdp)) throw new Error();
+      if (pc !== L.pc) return;
+      const ans = await packSignal('a', pc.localDescription);
+      diag.rtc = 'рядом: покажите ответ партнёру'; drawQr(ans); L.answer = ans; ui();
+    } catch (e) {
+      error = 'Нет прямого соединения. Проверьте общую сеть Wi-Fi и разрешение на доступ к локальной сети.';
+      view = 'n-choose'; ui();
+    }
   }
   async function localHostApplyAnswer(text) {
     let sig;

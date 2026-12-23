@@ -4178,7 +4178,9 @@ function onPartyStart(cfg) {
 }
 const syncObj = () => ({ roles: P.roles, l: S.cur.l, ep: S.cur.ep, unE: S.unE });
 function onPartyMsg(type, d, from) {
-  if (!P.on) return;
+  if (!P.on || (type !== 'needSync' && (!d || typeof d !== 'object'))) return;
+  if ((type === 'lvl' || type === 'sync') && (!Number.isInteger(d.l) || d.l < -2 || d.l >= NEL)) return;
+  if ((type === 'sync' || type === 'assign') && (!d.roles || typeof d.roles !== 'object')) return;
   if (type === 'assign' && from === 0) {
     P.roles = d.roles || {}; applyMyRole();
     if (P.pend && P.myRole !== P.pend) { const o = ownerOf(P.pend); if (o >= 0 && o !== Party.me.slot) toast('«' + ROLE_NAME[P.pend] + '» уже взял ' + pName(o)); }

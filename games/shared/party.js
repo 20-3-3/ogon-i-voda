@@ -89,14 +89,15 @@
   // Transport budget. Public brokers throttle / kick clients that publish too often, and all phones on one Wi-Fi share one
   // public IP, so the relay path is batched: every RELAY_TICK ms at most one publish per topic per broker, each broker
   // connection has its own token bucket, fast state is latest-wins, reliable messages are acked and retransmitted.
-  const RELAY_TICK = 100, BUCKET_CAP = 16, BUCKET_RATE = 11, BATCH_MAX = 24000;
-  const T_HOST_LOST = 15000, T_GUEST_OFF = 15000, T_GUEST_DROP = 25000, T_WEAK = 3000;
+  const LAN = !!document.querySelector('meta[name="local-room"][content="lan"]');
+  const RELAY_TICK = LAN ? 32 : 100, BUCKET_CAP = 16, BUCKET_RATE = 11, BATCH_MAX = 24000;
+  const T_HOST_LOST = 30000, T_GUEST_OFF = 30000, T_GUEST_DROP = 45000, T_WEAK = 3000;
   const NTFY = 'ntfy.sh';
   const STUN = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }, { urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.nextcloud.com:443' }];
   const BASE = (document.currentScript && document.currentScript.src) ? new URL('.', document.currentScript.src).href : '';
-  const rnd = (n) => Math.random().toString(36).slice(2, 2 + n).padEnd(n, '0');
+  const rnd = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => (b % 36).toString(36)).join('');
   const now = () => Date.now();
-  const rtcOk = () => typeof RTCPeerConnection === 'function' && !window.PARTY_TEST_NORTC;
+  const rtcOk = () => !LAN && typeof RTCPeerConnection === 'function' && !window.PARTY_TEST_NORTC;
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
   const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
@@ -245,8 +246,8 @@
     const q = rq(suffix); q.list.push(s); if (q.list.length > 1500) q.list.splice(0, q.list.length - 1500);
     if (imp) { q.imp = true; ntfyMaybe(s); }
   }
-  function relayFast(suffix, key, s) { rq(suffix).fast[key] = s; }
-  function mqttUp() { return relays.some(r => r.ok && r.kind === 'mqtt'); }
+  function relayFast(suffix, key, s) { if (!nearby) rq(suffix).fast[key] = s; }
+  function mqttUp() { return relays.some(r => r.ok && (r.kind === 'mqtt' || r.kind === 'lan')); }
   function take(r) {
     const t = now(), pen = t < (r.penalty || 0) ? 0.45 : 1;
     r.tokens = Math.min(BUCKET_CAP, (r.tokens == null ? BUCKET_CAP : r.tokens) + (t - (r.refill || t)) / 1000 * BUCKET_RATE * pen); r.refill = t;
@@ -273,7 +274,7 @@
       while (used < q.list.length && (size + q.list[used].length < BATCH_MAX || !items.length)) { size += q.list[used].length + 1; items.push(q.list[used]); used++; }
       const batch = '{"t":"B","i":' + JSON.stringify(tok) + ',"b":[' + items.join(',') + ']}';
       let sent = 0;
-      relays.forEach(r => { if (r.ok && r.kind === 'mqtt' && (force || take(r))) { r.send(batch, suffix); sent++; } });
+      relays.forEach(r => { if (r.ok && (r.kind === 'lan' || (r.kind === 'mqtt' && (force || take(r))))) { r.send(batch, suffix); sent++; } });
       if (sent) { q.list.splice(0, used); q.fast = {}; q.imp = false; }
       else if (!mqttUp()) { q.fast = {}; if (q.list.length > 300) q.list.splice(0, q.list.length - 300); }  // keep reliable items for when a broker comes back
     }
@@ -315,7 +316,41 @@
     return r;
   }
   function checkRelays() { relays.forEach(r => { if (r.check) r.check(); }); }
+  // The optional local server serves both pages and WebSockets. Never contact public brokers in LAN mode.
+  function lanRelay(ss) {
+    const url = 'ws://' + location.host + '/room/' + code + (isHost ? '/host' : '/guest');
+    let socket, retry, stopped = false, lastRx = 0;
+    const r = { name: 'Wi-Fi', kind: 'lan', ok: false,
+      send(data) { if (socket?.readyState === WebSocket.OPEN) socket.send(data); },
+      stop() { stopped = true; clearTimeout(retry); socket?.close(); },
+      check() { if (socket && now() - lastRx > 12000 && (!isHost || seats.length > 1)) socket.close(); }
+    };
+    function connect() {
+      if (ss !== session || stopped) return;
+      lastRx = now();
+      socket = new WebSocket(url);
+      socket.onopen = () => {
+        if (stopped || ss !== session) return;
+        r.ok = true; error = ''; ui();
+        if (isHost) bcastRoster(); else sendJoin();
+      };
+      socket.onmessage = e => {
+        lastRx = now();
+        if (!stopped && ss === session) relayIn(e.data, 'lan');
+      };
+      socket.onclose = e => {
+        r.ok = false;
+        if (stopped || ss !== session) return;
+        if (e.code === 4001) return giveUp('Код занят. Создайте комнату ещё раз.', true);
+        retry = setTimeout(connect, 1000);
+        ui();
+      };
+    }
+    connect();
+    return r;
+  }
   function relaysStart(ss) {
+    if (LAN) { relays = [lanRelay(ss)]; return; }
     const subs = isHost ? ['h'] : ['all', 'g/' + tok];
     relays = BROKERS.map(u => mqttRelay(u, ss, subs)); relays.push(ntfyRelay(ss));
     diag.mq = 'подключаюсь…';
@@ -323,8 +358,8 @@
   const seenVia = { mqtt: {}, ntfy: {} };   // peer token -> last time a packet from it arrived through this kind of relay
   function relayIn(text, kind) {
     let d; try { d = JSON.parse(text); } catch (e) { return; }
-    if (d && typeof d.i === 'string' && d.i !== tok) seenVia[kind === 'ntfy' ? 'ntfy' : 'mqtt'][d.i] = now();
-    if (d && d.t === 'B' && Array.isArray(d.b)) { if (d.i === tok) return; d.b.forEach(x => onPkt(x, 'mq')); }
+    if (d && typeof d.i === 'string' && /^[a-z0-9]{16}$/.test(d.i) && d.i !== tok) seenVia[kind === 'ntfy' ? 'ntfy' : 'mqtt'][d.i] = now();
+    if (d && d.t === 'B' && Array.isArray(d.b)) { if (d.i === tok) return; d.b.forEach(x => { if (x && x.i === d.i) onPkt(x, 'mq'); }); }
     else onPkt(d, 'mq');
   }
   // a peer we only hear through ntfy (no common MQTT broker): keep it alive with rare keep-alives over ntfy
@@ -335,12 +370,20 @@
   function Lk(key) { return L[key] || (L[key] = { key, pc: null, fast: null, safe: null, sid: '', answered: false, resend: 0, made: 0, tRtc: 0, tMq: 0, openT: 0, rtt: { rtc: 0, mq: 0 } }); }
   const fastOpen = (lk) => !!(lk && lk.fast && lk.fast.readyState === 'open');
   const safeOpen = (lk) => !!(lk && lk.safe && lk.safe.readyState === 'open');
-  function alive(lk) { return fastOpen(lk) && now() - Math.max(lk.tRtc, lk.openT) < 3500; }
+  function alive(lk) {
+    // Offline there is no relay. Keep probing an open channel after sleep or packet loss.
+    return fastOpen(lk) && (nearby || now() - Math.max(lk.tRtc, lk.openT) < 3500);
+  }
   function chSend(ch, s) { try { if (ch.readyState === 'open' && (ch.bufferedAmount || 0) < 262144) ch.send(s); } catch (e) {} }
   // mode: 'fast' (rtc fast channel, else relay) | 'rel' (rtc ordered channel, else relay) | 'both' (rtc and relay) | 'mq' (relay only)
   function xmit(key, m, mode, imp) {
     m.to = isHost ? key : 'h';
     const s = JSON.stringify(m), lk = L[key], al = alive(lk), suffix = isHost ? 'all' : 'h';
+    if (nearby) {
+      const channel = mode === 'fast' && fastOpen(lk) ? lk.fast : safeOpen(lk) ? lk.safe : lk && lk.fast;
+      if (channel) chSend(channel, s);
+      return;
+    }
     if (mode === 'fast') { if (al) return chSend(lk.fast, s); if (m.t === 'p' || m.t === 'P') return relayFast(suffix, m.t + (isHost ? key : ''), s); }
     else if (mode === 'rel') { if (al && safeOpen(lk)) return chSend(lk.safe, s); }
     else if (mode === 'both') { if (al) chSend(safeOpen(lk) ? lk.safe : lk.fast, s); }
@@ -360,7 +403,8 @@
   }
   function onRel(key, m) {
     const s = inS(key);
-    if (m.q < s.next) return;
+    if (!Number.isSafeInteger(m.q) || m.q < s.next || typeof m.k !== 'string' || m.k.length > 128) return;
+    if (m.q > s.next && Object.keys(s.hold).length >= 1000) return;
     if (m.q > s.next) { s.hold[m.q] = m; if (!s.since) s.since = now(); return; }
     procRel(key, m); s.next++;
     drain(key, s);
@@ -377,7 +421,7 @@
       if (age > 350 && now() - s.nacked > 900) {
         s.nacked = now();
         const n = pk('nack', { from: s.next }); n.to = isHost ? key : 'h';
-        relayPub(isHost ? 'all' : 'h', JSON.stringify(n), false);
+        xmit(key, n, 'both');
       }
     }
     // sender side: resend what the peer has not acknowledged yet
@@ -388,7 +432,7 @@
     }
   }
   function onAck(key, n) {
-    const o = OUT[key]; if (!o || typeof n !== 'number' || n <= o.ack) return;
+    const o = OUT[key]; if (!o || !Number.isSafeInteger(n) || n > o.q || n <= o.ack) return;
     o.ack = n; while (o.buf.length && o.buf[0].q <= n) o.buf.shift();
   }
   const ackOf = (key) => (IN[key] ? IN[key].next - 1 : 0);
@@ -410,8 +454,15 @@
   const rttPend = {};
   function onPkt(d, via, lkIn) {
     if (!d || typeof d !== 'object' || typeof d.i !== 'string' || d.i === tok || !code) return;
-    if (isHost && lkIn && lkIn.key !== d.i && lkIn.key[0] === '~') bindNear(lkIn, d.i);
+    if (!/^[a-z0-9]{16}$/.test(d.i) || !/^[a-z0-9]{6}$/.test(d.e) || !Number.isSafeInteger(d.s)) return;
+    if (nearby && via !== 'rtc') return;
     if (d.to && d.to !== tok && !(d.to === 'h' && isHost)) return;
+    if (!isHost && !['welcome', 'full', 'roster', 'start', 'm', 'P', 'hh', 'nack', 'a', 'sig', 'hostbye', 'kicked'].includes(d.t)) return;
+    if (isHost && lkIn && lkIn.key !== d.i) {
+      if (lkIn !== near.pend || d.t !== 'join') return;
+      bindNear(lkIn, d.i);
+    }
+    if (!isHost && hostTok && d.i !== hostTok) return;
     const t0 = now();
     if (d.t !== 'p' && d.t !== 'P' && d.t !== 'm') {
       const key = d.i + d.e + ':' + d.s;
@@ -422,7 +473,7 @@
       const S0 = seatByTok[d.i]; if (S0 && S0.byeEp && d.e === S0.byeEp) return;  // late copies (other brokers) after a farewell
       if (d.t === 'join') return hostJoin(d, via);
       const S = seatByTok[d.i]; if (!S) return;
-      if (d.e !== S.ep) { if (d.t === 'hb' || d.t === 'p') return; }
+      if (d.e !== S.ep) return;
       S.last = t0;
       const lk = Lk(d.i); if (via === 'rtc') lk.tRtc = t0; else lk.tMq = t0;
       if (!S.online) setOnline(S, true);
@@ -514,7 +565,7 @@
       if (seats.length >= (HUB ? CAP : G.max)) { xmit(d.i, pk('full', { why: 'full' }), 'both', true); return; }
       S = addSeat(d.i, d); isNew = true;
     } else {
-      if (S.ep !== d.e) { S.ep = d.e; delete OUT[S.tok]; delete IN[S.tok]; const r = rec(S.slot); r.lastS = 0; closeLink(S.tok); }
+      if (S.ep !== d.e) { S.ep = d.e; delete OUT[S.tok]; delete IN[S.tok]; const r = rec(S.slot); r.lastS = 0; if (via !== 'rtc') closeLink(S.tok); }
       let changed = false;
       const nm = uniqName(cleanName(d.name), S); if (nm !== S.name) { S.name = nm; changed = true; }
       const rq = JSON.stringify(d.skin == null ? null : d.skin);
@@ -537,6 +588,7 @@
   }
   function setOnline(S, on) {
     if (S.online === on) return;
+    if (nearby && !on && !near.pend) setTimeout(nearNewOffer, 0);
     S.online = on; hostEvent(on ? 'join' : 'leave', S.slot); bump();
   }
   function closeLink(key) {
@@ -552,6 +604,7 @@
     seats.forEach((x, i) => { x.slot = i; });
     for (const k in ST) delete ST[k]; // slots shifted: drop buffered states (lobby only)
     hostEvent('leave', old); bump();
+    if (nearby && !near.pend) nearNewOffer();
   }
   function goOffline(S) { if (room.started) setOnline(S, false); else removeSeat(S); }
   function hostState(S, d) {
@@ -561,24 +614,27 @@
     if (HUB) call('state', S.slot);
   }
   // forward fresh states from everyone to every guest as one bundle (20–60 Hz over rtc, ~20 Hz over a relay)
-  const lastBundle = {};
+  const lastBundle = {}, lastSnapshot = {};
   let lastRelayBundle = 0;
   function bundleTick() {
     if (!code) return;
     flushRelays(false);
     if (!isHost || seats.length < 2) return;
     const t0 = now();
-    if (t0 - lastRelayBundle >= RELAY_TICK - 4 && seats.some(G2 => G2.slot && G2.online && !alive(L[G2.tok]))) {
+    if (!nearby && t0 - lastRelayBundle >= RELAY_TICK - 4 && seats.some(G2 => G2.slot && G2.online && !alive(L[G2.tok]))) {
       lastRelayBundle = t0; const es = [];
       seats.forEach(S => { const r = ST[S.slot]; if (r && r.latest && (r.ver > (r.sentR || 0) || t0 - (r.sentRT || 0) > 1000)) { r.sentR = r.ver; r.sentRT = t0; es.push([S.slot, r.fq, r.w || t0, r.latest]); } });
       if (es.length) relayFast('all', 'P', JSON.stringify(pk('P', { es })));
     }
     seats.forEach(G2 => {
       if (G2.slot === 0 || !G2.online) return;
-      const lk = L[G2.tok]; if (!alive(lk)) return;
+      const lk = L[G2.tok]; if (!alive(lk) && !(nearby && safeOpen(lk))) return;
+      // A stationary player may never change state again after a lost final packet.
+      const refresh = t0 - (lastSnapshot[G2.tok] || 0) >= 1000;
+      if (refresh) lastSnapshot[G2.tok] = t0;
       if (t0 - (lastBundle[G2.tok] || 0) < 16) return;
       const es = [];
-      seats.forEach(S => { if (S.slot === G2.slot) return; const r = ST[S.slot]; if (r && r.latest && r.ver > (r.sent[G2.tok] || 0)) { r.sent[G2.tok] = r.ver; es.push([S.slot, r.fq, r.w || t0, r.latest]); } });
+      seats.forEach(S => { if (S.slot === G2.slot) return; const r = ST[S.slot]; if (r && r.latest && (refresh || r.ver > (r.sent[G2.tok] || 0))) { r.sent[G2.tok] = r.ver; es.push([S.slot, r.fq, r.w || t0, r.latest]); } });
       if (!es.length) return;
       lastBundle[G2.tok] = t0;
       xmit(G2.tok, pk('P', { es }), 'fast');
@@ -586,7 +642,7 @@
   }
   function guestStates(d) {
     if (!Array.isArray(d.es)) return;
-    d.es.forEach(e => { if (e[0] === me.slot) return; const r = rec(e[0]); if (e[1] <= r.fq) return; r.fq = e[1]; r.w = e[2]; r.latest = e[3]; r.ver++; recordSnap(r, e[2], e[3]); if (HUB) call('state', e[0]); });
+    d.es.forEach(e => { if (!Array.isArray(e) || !Number.isInteger(e[0]) || e[0] < 0 || e[0] >= CAP || !Number.isSafeInteger(e[1]) || !e[3] || typeof e[3] !== 'object' || e[0] === me.slot) return; const r = rec(e[0]); if (e[1] <= r.fq) return; r.fq = e[1]; r.w = e[2]; r.latest = e[3]; r.ver++; recordSnap(r, e[2], e[3]); if (HUB) call('state', e[0]); });
   }
 
   // ---------- guest ----------
@@ -605,7 +661,9 @@
     if (silent) { silent = false; if (!room.started) { buildOverlay(); ov.hidden = false; ui(); } }
   }
   function applyRoster(r, fromWelcome) {
-    if (!r || typeof r.v !== 'number') return;
+    if (!r || !Number.isSafeInteger(r.v) || !Array.isArray(r.players) || r.players.length > CAP ||
+        !r.players.every(p => p && typeof p.name === 'string' && Number.isInteger(p.slot) && p.slot >= 0 && p.slot < CAP) ||
+        !Array.isArray(r.ev) || !r.ev.every(e => e && (e.k === 'join' || e.k === 'leave'))) return;
     if (r.v < room.v && !fromWelcome) return;
     const was = room, changed = r.v > room.v || fromWelcome;
     if (!changed) { // same version: only link quality changes
@@ -694,10 +752,17 @@
     });
   }
   function rtcWire(lk, ch, pc) {
-    ch.onmessage = (e) => { let d; try { d = JSON.parse(e.data); } catch (er) { return; } onPkt(d, 'rtc', lk); };
+    ch.onmessage = (e) => { if (pc !== lk.pc || typeof e.data !== 'string') return; let d; try { d = JSON.parse(e.data); } catch (er) { return; } onPkt(d, 'rtc', lk); };
     ch.onopen = () => {
       if (pc !== lk.pc) return;
-      if (ch.label === 'duo') { lk.fast = ch; lk.openT = now(); rtcDiag(); ui(); if (!isHost) { if (st === 'joining') { lastJoin = now(); sendJoin(); } flushState(false); sendHb(); } } else lk.safe = ch;
+      if (ch.label === 'duo') {
+        lk.fast = ch; lk.openT = now(); rtcDiag(); ui();
+      } else if (ch.label === 'duo-safe') lk.safe = ch;
+      else return;
+      if (!isHost) {
+        if (st === 'joining') { lastJoin = now(); sendJoin(); }
+        flushState(false); sendHb();
+      }
     };
     ch.onclose = () => { if (pc === lk.pc && ch === lk.fast) { lk.fast = null; rtcDiag(); ui(); } };
   }
@@ -729,7 +794,7 @@
     sigSend(key, 'offer', { sdp, sid });
   }
   function rtcKick() {
-    if (!code || isHost || st !== 'joined' || !rtcOk()) return;
+    if (nearby || !code || isHost || st !== 'joined' || !rtcOk()) return;
     if (alive(L.H)) return;
     xmit('H', pk('sig', { k: 'hi' }), 'mq', true);
   }
@@ -737,7 +802,7 @@
   function startRtcSoon() { clearTimeout(rtcSoon); rtcSoon = setTimeout(rtcKick, 50); }
   function onRelayUp() { if (!isHost) { if (st === 'joining') sendJoin(); startRtcSoon(); } }
   async function onSig(d) {
-    if (!rtcOk()) return;
+    if (nearby || !rtcOk()) return;
     if (isHost) {
       const S = seatByTok[d.i]; if (!S) return;
       const lk = Lk(d.i);
@@ -782,7 +847,7 @@
     // tiny host heartbeat with the acks of every guest stream: direct to linked guests, one copy on the relays for the rest
     const acks = {}; seats.forEach(S => { if (S.slot) acks[S.tok] = ackOf(S.tok); });
     const m = pk('hh', { acks }), s = JSON.stringify(m); let anyRelay = false;
-    seats.forEach(S => { if (!S.slot || !S.online) return; const lk = L[S.tok]; if (alive(lk)) chSend(lk.fast, s); else anyRelay = true; });
+    seats.forEach(S => { if (!S.slot || !S.online) return; const lk = L[S.tok]; if (nearby && safeOpen(lk)) chSend(lk.safe, s); else if (alive(lk)) chSend(lk.fast, s); else anyRelay = true; });
     if (anyRelay || seats.length > 1) relayFast('all', 'hh', s);
     if (seats.some(S => S.slot && S.online && !alive(L[S.tok]) && ntfyOnly(S.tok)) && now() - lastNtHh > 7000) { lastNtHh = now(); ntfyMaybe(s); }
   }
@@ -817,12 +882,12 @@
     if (t0 - lastHb > 1000) { lastHb = t0; sendHb(); }
     const lk = Lk('H');
     if (t0 - lastPingR > 1000) { lastPingR = t0; if (alive(lk)) xmit('H', pk('q', { ts: performance.now() }), 'fast'); }
-    if (t0 - lastPingM > 2000) { lastPingM = t0; xmit('H', pk('q', { ts: performance.now() }), 'mq'); }
+    if (!nearby && t0 - lastPingM > 2000) { lastPingM = t0; xmit('H', pk('q', { ts: performance.now() }), 'mq'); }
     if (t0 - lastKick > 5000) { lastKick = t0; rtcKick(); }
     if (t0 - lastAct > 10000) { lastAct = t0; saveAct(); }
     rtcDiag();
     weak(t0 - hostLast > T_WEAK ? ['хозяином'] : []);
-    if (t0 - hostLast > T_HOST_LOST) hostGone('Хозяин пропал: связи нет больше 15 секунд');
+    if (t0 - hostLast > T_HOST_LOST) hostGone('Нет связи с хозяином');
   }
   // small non-blocking notice while some link is silent (instead of dropping the player at once)
   let weakEl = null, weakTxt = '';
@@ -836,10 +901,14 @@
   setInterval(bundleTick, 16);
   setInterval(() => { if (ov && !ov.hidden) ui(); }, 1000);
   // back from sleep / another app, or the network changed: check every relay socket at once (they often die silently)
-  function wakeUp() { if (!code) return; checkRelays(); if (!isHost) { if (st === 'joined') { sendHb(); startRtcSoon(); } else if (st === 'joining' || st === 'lost') sendJoin(); } else bcastRoster(); }
+  function wakeUp() {
+    if (!code) return;
+    // Give queued heartbeats time to arrive before the first timer tick after suspension.
+    if (isHost) seats.forEach(S => { if (S.online) S.last = Math.max(S.last, now() - T_GUEST_OFF + 5000); });
+    else hostLast = Math.max(hostLast, now() - T_HOST_LOST + 5000);
+    checkRelays(); if (!isHost) { if (st === 'joined') { sendHb(); startRtcSoon(); } else if (st === 'joining' || st === 'lost') sendJoin(); } else bcastRoster(); }
   window.addEventListener('online', wakeUp); window.addEventListener('pageshow', (e) => { if (e.persisted) wakeUp(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && code) checkRelays(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && code) { if (!isHost) { if (st === 'joined') { sendHb(); flushState(true); } else if (st === 'joining' || st === 'lost') sendJoin(); } else bcastRoster(); } });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wakeUp(); });
 
   // ---------- «Рядом, без интернета»: QR handshake, direct WebRTC over the same Wi-Fi / personal hotspot, no servers ----------
   // Host shows an offer QR; a new player scans it and shows an answer QR; host scans the answer -> direct link. Repeat per player.
@@ -850,9 +919,10 @@
   };
   async function zip(text) {
     const raw = new TextEncoder().encode(text);
-    if (typeof CompressionStream === 'undefined') return 'r' + b64u.enc(raw);
-    const buf = await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer();
-    return 'z' + b64u.enc(new Uint8Array(buf));
+    try {
+      const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+      return 'z' + b64u.enc(new Uint8Array(await new Response(stream).arrayBuffer()));
+    } catch (e) { return 'r' + b64u.enc(raw); }
   }
   async function unzip(x) {
     const kind = x[0], bytes = b64u.dec(x.slice(1));
@@ -860,19 +930,20 @@
     const buf = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
     return new TextDecoder().decode(buf);
   }
-  function slimSdp(sdp) { return sdp.split(/\r?\n/).filter(l => l && !/^a=candidate:.* tcp /i.test(l) && !/^a=extmap/.test(l) && !/^a=msid-semantic/.test(l)).join('\r\n') + '\r\n'; }
+  function slimSdp(sdp) { return sdp.split(/\r?\n/).filter(l => l && !/^a=extmap/.test(l) && !/^a=msid-semantic/.test(l)).join('\r\n') + '\r\n'; }
   async function packNear(kind, o) { return 'P1' + kind + (await zip(JSON.stringify(o))); }
   async function unpackNear(text) {
     text = String(text || '').trim(); const i = text.indexOf('P1'); if (i < 0) throw new Error('bad');
     text = text.slice(i).split(/\s/)[0];
-    const o = JSON.parse(await unzip(text.slice(3))); if (!o || typeof o.s !== 'string') throw new Error('bad');
+    if (text.length > 8192) throw new Error('bad');
+    const o = JSON.parse(await unzip(text.slice(3))); if (!o || typeof o.s !== 'string' || !/^~[a-z0-9]{6}$/.test(o.k) || !/^a=candidate:/m.test(o.s)) throw new Error('bad');
     o.kind = text[2]; return o;
   }
   function bindNear(lk, t) {
     // a nearby link (temporary key '~…') just delivered its first packet: from now on it belongs to guest token t
     if (L[t] && L[t] !== lk) closeLink(t);
     delete L[lk.key]; lk.key = t; L[t] = lk;
-    if (near.pend === lk) near.pend = null;
+    if (near.pend === lk) { near.pend = null; near.offerTxt = ''; }
     setTimeout(() => { if (nearby && isHost) nearNewOffer(); }, 300);
   }
   function hostNearby() {
@@ -896,67 +967,104 @@
       await Promise.race([p.catch(() => {}), new Promise((r) => setTimeout(r, 15000))]);
     })());
   }
+  const noAddress = 'Браузер не дал адрес для прямой связи. Подключитесь к общему Wi-Fi, разрешите камеру и доступ к локальной сети. Если не помогает, используйте локальный сервер.';
+  function discardOffer() {
+    const lk = near.pend;
+    near.pend = null; near.offerTxt = '';
+    if (lk) { closeLink(lk.key); delete L[lk.key]; }
+  }
+  async function localSignal(pc, kind, fields) {
+    await gatherDone(pc, 5000);
+    const s = slimSdp(pc.localDescription.sdp);
+    if (!/^a=candidate:/m.test(s)) throw new Error(noAddress);
+    return packNear(kind, { ...fields, s });
+  }
   async function nearNewOffer() {
-    if (!nearby || !isHost || !rtcOk()) return;
-    await unlockLocal(); if (!nearby || !isHost) return;
-    if (near.pend && near.pend.pc && near.pend.pc.connectionState === 'new' && !near.pend.answered) return;
-    if (seats.filter(S => S.online).length >= (HUB ? CAP : G.max)) { near.offerTxt = ''; ui(); return; }
-    const ss = session, key = '~' + rnd(6), lk = Lk(key); lk.made = now(); near.pend = lk; near.offerTxt = ''; ui();
-    const pc = rtcNewPc(lk);
-    rtcWire(lk, pc.createDataChannel('duo', { ordered: false, maxRetransmits: 0 }), pc);
-    rtcWire(lk, pc.createDataChannel('duo-safe', { ordered: true }), pc);
-    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'failed' && near.pend === lk) { near.err = 'Не получилось соединиться напрямую. Телефоны должны быть в одной сети (Wi-Fi, точка доступа или Bluetooth-модем), VPN выключен. Покажите новый код.'; nearNewOffer(); } });
+    if (!nearby || !isHost || near.pend) return;
+    if (!rtcOk()) { near.err = 'WebRTC недоступен. Используйте другой браузер или локальный сервер.'; ui(); return; }
+    if (seats.filter(S => S.online).length >= (HUB ? CAP : G.max)) { ui(); return; }
+    const ss = session, key = '~' + rnd(6), lk = Lk(key);
+    near.pend = lk; ui();
     try {
+      await unlockLocal();
+      if (ss !== session || near.pend !== lk) return;
+      const pc = rtcNewPc(lk);
+      rtcWire(lk, pc.createDataChannel('duo', { ordered: false, maxRetransmits: 0 }), pc);
+      rtcWire(lk, pc.createDataChannel('duo-safe', { ordered: true }), pc);
       await pc.setLocalDescription(await pc.createOffer());
-      await gatherDone(pc, 2000);
-      if (ss !== session || lk.pc !== pc) return;
-      near.offerTxt = await packNear('o', { g: G.game, c: code, k: key, s: slimSdp(pc.localDescription.sdp) });
-    } catch (e) { near.err = 'Браузер не дал создать прямое соединение.'; }
-    drawnQr = ''; ui();
+      const offer = await localSignal(pc, 'o', { g: G.game, c: code, k: key });
+      if (near.pend !== lk) return;
+      near.offerTxt = offer;
+    } catch (e) {
+      if (near.pend !== lk) return;
+      discardOffer();
+      near.err = e.message === noAddress ? noAddress : 'Не удалось создать прямое соединение. Попробуйте ещё раз.';
+    }
+    ui();
   }
   async function nearHostAnswer(text) {
     let o; try { o = await unpackNear(text); } catch (e) { near.err = 'Это не код игры. Отсканируйте код-ответ с экрана игрока.'; ui(); return; }
     if (o.kind !== 'a') { near.err = 'Это код хозяина. Нужен ответ с экрана игрока.'; ui(); return; }
     const lk = L[o.k];
-    if (!lk || !lk.pc || lk.answered) { near.err = 'Этот ответ к старому коду. Пусть игрок отсканирует ваш текущий код заново.'; ui(); return; }
+    if (!lk || lk !== near.pend || !lk.pc || lk.answered) { near.err = 'Этот ответ к старому коду. Пусть игрок отсканирует ваш текущий код заново.'; ui(); return; }
     try { lk.answered = true; await lk.pc.setRemoteDescription({ type: 'answer', sdp: o.s }); near.err = ''; }
     catch (e) { lk.answered = false; near.err = 'Не удалось применить ответ. Пусть игрок отсканирует ваш код заново.'; ui(); return; }
-    near.view = 'host'; ui();
-    setTimeout(() => { if (nearby && isHost && L[o.k] === lk && !fastOpen(lk)) { near.err = 'Соединение не устанавливается. Оба телефона должны быть в одной сети (Wi-Fi, точка доступа или Bluetooth-модем); VPN выключите. Показываю новый код.'; if (near.pend === lk) near.pend = null; closeLink(o.k); delete L[o.k]; nearNewOffer(); } }, 15000);
+    if (near.pend !== lk) return;
+    near.offerTxt = ''; ui();
+    setTimeout(() => {
+      if (near.pend !== lk) return;
+      discardOffer();
+      near.err = 'Нет связи. Проверьте, что Wi-Fi разрешает связь между устройствами, и повторите обмен кодами.';
+      nearNewOffer();
+    }, 20000);
   }
   async function nearGuestOffer(text) {
     let o; try { o = await unpackNear(text); } catch (e) { near.err = 'Это не код игры. Отсканируйте QR-код с экрана хозяина.'; ui(); return; }
     if (o.kind !== 'o') { near.err = 'Это код-ответ. Нужен код с экрана хозяина.'; ui(); return; }
-    if (o.g && o.g !== G.game) { near.err = 'Этот код от другой игры. Откройте одну и ту же игру на всех телефонах.'; ui(); return; }
+    if (!rtcOk()) { near.err = 'WebRTC недоступен в этом браузере.'; ui(); return; }
+    if (!/^[0-9]{4}$/.test(o.c) || o.g !== G.game) { near.err = 'Этот код от другой игры. Откройте одну и ту же игру на всех телефонах.'; ui(); return; }
     stopAll(); nearby = true; isHost = false; code = String(o.c); tok = tokenFor(code); ep = rnd(6); error = ''; silent = false;
     st = 'joining'; joinSince = now(); lastJoin = now(); lastHb = now(); near.err = ''; near.view = 'answer'; near.answerTxt = '';
     me = { slot: -1, id: '', name: myName, skin: localSkin, team: 0 }; view = 'room'; ui();
     const ss = session; await unlockLocal(); if (ss !== session) return;
     const lk = Lk('H'); lk.sid = o.k; lk.made = now();
-    const pc = rtcNewPc(lk); pc.ondatachannel = (e) => rtcWire(lk, e.channel, pc);
-    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'failed' && lk.pc === pc) { near.err = 'Не получилось соединиться напрямую. Проверьте, что телефоны в одной сети (Wi-Fi, точка доступа или Bluetooth-модем) и VPN выключен, и отсканируйте новый код хозяина.'; near.view = 'choose'; ui(); } });
     try {
+      const pc = rtcNewPc(lk);
+      pc.ondatachannel = e => rtcWire(lk, e.channel, pc);
       await pc.setRemoteDescription({ type: 'offer', sdp: o.s });
       await pc.setLocalDescription(await pc.createAnswer());
-      await gatherDone(pc, 2000);
-      if (ss !== session || lk.pc !== pc) return;
-      near.answerTxt = await packNear('a', { k: o.k, s: slimSdp(pc.localDescription.sdp) });
-    } catch (e) { near.err = 'Не удалось подготовить ответ. Отсканируйте код хозяина ещё раз.'; }
+      const answer = await localSignal(pc, 'a', { k: o.k });
+      if (ss !== session) return;
+      near.answerTxt = answer;
+      setTimeout(() => {
+        if (session !== ss || st !== 'joining') return;
+        near.err = 'Если хозяин уже отсканировал ответ, проверьте общую сеть и повторите обмен QR-кодами.';
+        ui();
+      }, 30000);
+    } catch (e) {
+      if (ss !== session) return;
+      stopAll(); st = 'idle'; code = ''; view = 'near';
+      near.err = e.message === noAddress ? noAddress : 'Не удалось подготовить ответ. Отсканируйте новый код хозяина.';
+    }
     drawnQr = ''; ui();
   }
+  let scanId = 0;
   async function scanStart(onText) {
     scanStop();
+    const id = scanId;
     near.err = ''; near.scanning = true; ui();
     const vid = ov.querySelector(isHost && nearby ? '[data-r="hvid"]' : '[data-r="vid"]');
     try {
       await loadScript('jsqr', BASE + 'vendor/jsQR.js', () => typeof window.jsQR === 'function');
+      if (id !== scanId) return;
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false });
+      if (id !== scanId) { stream.getTracks().forEach(t => t.stop()); return; }
       if (!localP) localP = Promise.resolve();   // the camera is allowed: the page's own addresses are open to WebRTC now
       near.scan = { stream, stop: false };
       vid.srcObject = stream; vid.setAttribute('playsinline', ''); vid.muted = true; await vid.play();
       const cv = document.createElement('canvas'), g = cv.getContext('2d', { willReadFrequently: true });
       const tickScan = () => {
-        if (!near.scan || near.scan.stop) return;
+        if (id !== scanId || !near.scan || near.scan.stop) return;
         if (vid.videoWidth) {
           const k = Math.min(1, 900 / vid.videoWidth); cv.width = Math.round(vid.videoWidth * k); cv.height = Math.round(vid.videoHeight * k);
           g.drawImage(vid, 0, 0, cv.width, cv.height);
@@ -967,17 +1075,20 @@
       };
       tickScan();
     } catch (e) {
+      if (id !== scanId) return;
       scanStop();
       near.err = 'Камера недоступна (' + (e && e.name === 'NotAllowedError' ? 'нет разрешения — разрешите камеру для этого сайта в настройках Safari' : 'ошибка') + '). Можно скопировать код и вставить его в поле ниже.';
       ui();
     }
   }
-  function scanStop() { near.scanning = false; if (near.scan) { near.scan.stop = true; try { near.scan.stream.getTracks().forEach(t => t.stop()); } catch (e) {} near.scan = null; } }
+  function scanStop() { scanId++; near.scanning = false; if (near.scan) { near.scan.stop = true; try { near.scan.stream.getTracks().forEach(t => t.stop()); } catch (e) {} near.scan = null; } }
   function drawBigQr(cv, text) {
-    if (!cv || cv.dataset.text === text) return;
+    if (!cv) return;
+    if (cv.dataset.text === text) { cv.hidden = !text || cv.width <= 10; return; }
     cv.dataset.text = text;
     if (!text) { cv.hidden = true; return; }
     loadScript('qrgen', BASE + 'vendor/qrcode.js', () => typeof window.qrcode === 'function').then(() => {
+      if (cv.dataset.text !== text) return;
       const q = window.qrcode(0, 'L'); q.addData(text, 'Byte'); q.make();
       const n = q.getModuleCount(), quiet = 4, px = Math.max(3, Math.floor(760 / (n + quiet * 2)));
       cv.width = cv.height = (n + quiet * 2) * px;
@@ -999,12 +1110,12 @@
     for (const k in RQ) delete RQ[k]; weak([]);
     for (const k in L) { closeLink(k); delete L[k]; }
     for (const k in OUT) delete OUT[k]; for (const k in IN) delete IN[k];
-    for (const k in ST) delete ST[k]; for (const k in lastBundle) delete lastBundle[k];
+    for (const k in ST) delete ST[k]; for (const k in lastBundle) delete lastBundle[k]; for (const k in lastSnapshot) delete lastSnapshot[k];
     seen.clear(); seenQ.length = 0;
     seats = []; seatByTok = {}; mine = {}; clearTimeout(flushTimer); flushTimer = 0;
     room = { v: 0, mode: '', opts: {}, started: false, cfg: null, match: 0, players: [], evn: 0, ev: [] };
     me = { slot: -1, id: '', name: myName, skin: localSkin, team: 0 };
-    lastEv = 0; lastMatch = 0; sawLobby = false; hostLostFired = false; hostDead = false; hostEp = ''; oldEps.clear(); diag.rtc = diag.mq = '—';
+    lastEv = 0; lastMatch = 0; sawLobby = false; hostLostFired = false; hostDead = false; hostEp = hostTok = ''; oldEps.clear(); diag.rtc = diag.mq = '—';
   }
   function hostCreate(o) {
     stopAll(); isHost = true; code = (o && o.code) || String(1000 + Math.floor(Math.random() * 9000)); joinSince = now(); tok = (o && o.tok) || rnd(10) + rnd(6); ep = rnd(6); error = ''; silent = false;
@@ -1014,9 +1125,10 @@
     seats = [S]; seatByTok[tok] = S; me = { slot: 0, id: S.id, name: S.name, skin: S.skin, team: 0 };
     room.v = 1; syncMyRoom(); saveHost();
     relaysStart(session); view = 'room'; drawnQr = ''; ui();
-    setTimeout(() => { const ss = session; if (ss === session && st === 'hosting' && !relayUp()) { error = noRelayMsg(); ui(); } }, 8000);
+    const ss = session;
+    setTimeout(() => { if (ss === session && st === 'hosting' && !relayUp()) { error = noRelayMsg(); ui(); } }, 8000);
   }
-  function noRelayMsg() { return 'Не удаётся связаться ни с одним сервером-посредником. Возможно, их блокирует провайдер или VPN. Открой «Проверка связи» в меню игр — она покажет, что именно недоступно. Продолжаю пытаться…'; }
+  function noRelayMsg() { if (LAN) return 'Проверьте Wi-Fi и запущен ли локальный сервер.'; return 'Не удаётся связаться ни с одним сервером-посредником. Возможно, их блокирует провайдер или VPN. Открой «Проверка связи» в меню игр — она покажет, что именно недоступно. Продолжаю пытаться…'; }
   function joinRoom(c, o) {
     c = String(c || '').replace(/\D/g, '').slice(0, 4);
     if (c.length !== 4) { error = 'Код — это 4 цифры'; ui(); return; }
@@ -1025,8 +1137,9 @@
     me = { slot: -1, id: '', name: myName, skin: localSkin, team: 0 };
     relaysStart(session); view = 'room'; drawnQr = '';
     saveAct(); ui();
+    const ss = session;
     setTimeout(() => {
-      const ss = session; if (ss !== session || st !== 'joining' || silent) return;
+      if (ss !== session || st !== 'joining' || silent) return;
       error = relayUp() ? 'Комната ' + code + ' пока не отвечает. Проверь код: на телефоне хозяина должен быть открыт экран комнаты с этим кодом. Продолжаю пытаться…' : noRelayMsg();
       ui();
     }, 10000);
@@ -1092,8 +1205,7 @@
   function endMatch() {
     if (!isHost || !room.started) return;
     room.started = false; room.cfg = null; call('end');
-    seats.filter(S => !S.online).forEach(S => { seats = seats.filter(x => x !== S); delete seatByTok[S.tok]; closeLink(S.tok); });
-    seats.forEach((S, i) => { S.slot = i; });
+    seats.filter(S => !S.online).forEach(removeSeat);
     bump();
   }
   function kick(slot) { const S = seats[slot]; if (!isHost || !S || !S.slot) return; const m = pk('kicked', {}); m.to = S.tok; relayPub('all', JSON.stringify(m), true); const lk = L[S.tok]; if (alive(lk)) chSend(lk.safe || lk.fast, JSON.stringify(m)); const was = room.started; room.started = false; removeSeat(S); room.started = was; }
@@ -1261,7 +1373,8 @@
     <canvas class="pty-qr" data-r="qr" width="10" height="10" aria-label="QR-код для входа"></canvas>
     <video data-r="hvid" playsinline muted style="width:100%;max-height:40vh;border-radius:12px;background:#000;object-fit:cover" hidden></video>
     <div class="pty-st pty-err" data-r="hnerr" hidden></div>
-    <button class="pty-btn sm hot" data-r="hscan" hidden>📷 Сканировать ответ игрока</button>
+    <button class="pty-btn sm" data-r="renew" hidden>Новый QR-код</button>
+    <button class="pty-btn sm hot" data-r="hscan"  hidden>📷 Сканировать ответ игрока</button>
     <div class="pty-row" data-r="hprow" hidden><input class="pty-in" data-r="hpaste" placeholder="…или вставьте ответ" autocomplete="off" style="font-size:14px;min-height:40px"><button class="pty-btn sm" data-r="hpgo">OK</button></div>
     <button class="pty-btn sm" data-r="share">Позвать по ссылке</button>
   </div>
@@ -1287,6 +1400,7 @@
     document.body.appendChild(ov);
     const $ = (r) => ov.querySelector('[data-r="' + r + '"]');
     const nm = $('name'), nm2 = $('name2');
+    $('nearbtn').hidden = LAN;
     nm.value = nm2.value = myName === 'Игрок' && !lsGet('party.name') ? '' : myName;
     [nm, nm2].forEach(inp => { inp.addEventListener('input', () => { setName(inp.value); (inp === nm ? nm2 : nm).value = inp.value; }); });
     $('new').onclick = () => { setName(nm.value); hostCreate(); };
@@ -1305,6 +1419,7 @@
     $('npgo').onclick = () => { setName(nm.value); const v = $('npaste').value; $('npaste').value = ''; nearGuestOffer(v); };
     $('ncopy').onclick = () => copyText(near.answerTxt, $('ncopy'), 'Поделиться кодом текстом');
     $('nback').onclick = () => { scanStop(); if (nearby && !isHost) leave(); near.view = 'choose'; near.err = ''; view = 'main'; ui(); };
+    $('renew').onclick = () => { discardOffer(); near.err = ''; localP = null; nearNewOffer(); };
     $('hscan').onclick = () => { if (near.scanning) { scanStop(); ui(); return; } scanStart((t) => nearHostAnswer(t)); };
     $('hpgo').onclick = () => { const v = $('hpaste').value; $('hpaste').value = ''; nearHostAnswer(v); };
     $('auto').onclick = () => autoTeams();
@@ -1317,7 +1432,7 @@
       setTimeout(() => { $('share').textContent = 'Позвать по ссылке'; }, 2500);
     };
   }
-  function hideOverlay() { if (ov) ov.hidden = true; }
+  function hideOverlay() { scanStop(); if (ov) ov.hidden = true; }
   let lastListKey = '';
   function ui() {
     if (!ov) return;
@@ -1352,12 +1467,13 @@
     $('err0').textContent = error; $('err0').hidden = !error || inRoom;
     if (!inRoom) return;
     $('code').textContent = nearby ? 'Рядом' : (code || '····');
-    $('rl').textContent = nearby ? (isHost ? (near.offerTxt ? 'Новый игрок сканирует этот код' : (seats.filter(S => S.online).length >= (HUB ? CAP : G.max) ? 'Комната заполнена' : 'Готовлю код…')) : 'Комната рядом') : 'Код комнаты';
+    $('rl').textContent = nearby ? (isHost ? (near.offerTxt ? 'Новый игрок сканирует этот код' : (seats.filter(S => S.online).length >= (HUB ? CAP : G.max) ? 'Комната заполнена' : near.pend?.answered ? 'Соединяюсь…' : near.err && !near.pend ? 'Нет прямой связи' : 'Готовлю код…')) : 'Комната рядом') : 'Код комнаты';
     if (nearby) { const q = $('qr'); if (isHost && near.offerTxt && !near.scanning) { drawBigQr(q, near.offerTxt); } else q.hidden = true; }
     else { $('qr').hidden = false; delete $('qr').dataset.text; drawQr(roomLink()); }
     $('hvid').hidden = !(nearby && isHost && near.scanning);
-    $('hscan').hidden = !(nearby && isHost && (!room.started || HUB)); $('hscan').textContent = near.scanning ? 'Остановить камеру' : '📷 Сканировать ответ игрока';
-    $('hprow').hidden = !(nearby && isHost && (!room.started || HUB) && !near.scanning);
+    $('renew').hidden = !(nearby && isHost && !near.scanning && (near.err || near.offerTxt));
+    $('hscan').hidden = !(nearby && isHost && near.offerTxt && (!room.started || HUB)); $('hscan').textContent = near.scanning ? 'Остановить камеру' : '📷 Сканировать ответ игрока';
+    $('hprow').hidden = !(nearby && isHost && near.offerTxt && (!room.started || HUB) && !near.scanning);
     $('hnerr').textContent = nearby ? near.err : ''; $('hnerr').hidden = !(nearby && near.err);
     $('share').hidden = st === 'lost' || (nearby && !(isHost && near.offerTxt)); $('share').textContent = nearby ? 'Поделиться кодом текстом' : ($('share').textContent === 'Поделиться кодом текстом' ? 'Позвать по ссылке' : $('share').textContent);
     const players = room.players;
@@ -1431,7 +1547,7 @@
     else if (G.autoResume) setTimeout(resume, 0);
   }
   function resume() {
-    if (code) return false;
+    if (code || (!LAN && navigator.onLine === false)) return false;
     let h = null; try { h = JSON.parse(ssGet('party.host.' + G.game) || lsGet('party.host.' + G.game) || 'null'); } catch (e) {}
     if (h && h.code && h.tok && now() - h.t < 2 * 3600 * 1000) { hostCreate(h); return true; }
     clearHost();

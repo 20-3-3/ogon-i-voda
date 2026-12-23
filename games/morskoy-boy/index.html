@@ -2231,10 +2231,10 @@ if (HAVE_PARTY) {
   });
   Party.on('end', () => { if (M && M.net) { mpClearTimers(); M.gen++; M = null; G = null; ['ov-mpres', 'ov-mpmenu', 'ov-curtain'].forEach(i => ov(i, 0)); show('title'); mpNetOpen(); } });
   Party.on('msg', (type, d, from) => {
-    if (!M || !M.net) return;
+    if (!M || !M.net || !M.g.pl.some(p => p.slot === from) || !d || typeof d !== 'object') return;
     if (M.H) {
-      if (type === 'fleet') { M.H.setFleet(from, d); }
-      else if (type === 'fire') { const r = M.H.fire(from, d.tg | 0, d.x | 0, d.y | 0); if (!r.ok) Party.send('snap', M.H.snapFor(from), from); }
+      if (type === 'fleet' && Array.isArray(d)) { M.H.setFleet(from, d); }
+      else if (type === 'fire' && [d.tg, d.x, d.y].every(Number.isInteger)) { const r = M.H.fire(from, d.tg, d.x, d.y); if (!r.ok) Party.send('snap', M.H.snapFor(from), from); }
       else if (type === 'need') Party.send('snap', M.H.snapFor(from), from);
     } else if (from === 0) mpOnMsg(type, d, from, false);
   });

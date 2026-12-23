@@ -1,30 +1,54 @@
-// Offline cache for the games site: pages open even without internet (needed for the «Рядом» mode on a hotspot).
-// Same-origin files: network first (so updates arrive), cache as fallback. Other sites (fonts, libs): cache as fallback.
-const CACHE = 'duo-games-v9';
+// Increment the version when changing any bundled asset.
+const PREFIX = 'duo-games:' + self.registration.scope + ':';
+const CACHE = PREFIX + '10';
 const CORE = ['./', 'index.html', 'games/', 'games/index.html', 'games/shared/duo.js', 'games/shared/save.js', 'games/shared/party.js', 'games/shared/hub.js', 'games/shared/vfix.js', 'games/shared/fonts/fonts.css', 'games/shared/fonts/Nunito.woff', 'games/shared/fonts/RuslanDisplay.woff', 'games/shared/fonts/PressStart2P.woff', 'games/shared/fonts/RussoOne.woff', 'games/shared/fonts/Oswald.woff', 'games/shared/fonts/PTSansCaption-Regular.woff', 'games/shared/fonts/PTSansCaption-Bold.woff', 'games/shared/fonts/Caveat.woff', 'games/shared/fonts/RubikMonoOne.woff', 'games/shared/fonts/Rubik.woff', 'games/check.html', 'games/shared/vendor/qrcode.js', 'games/shared/vendor/jsQR.js',
   'games/morskoy-boy/', 'games/zabeg/', 'games/artilleriya/', 'games/risuy/'];
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then(c => Promise.all(CORE.map(u => c.add(u).catch(() => {})))).then(() => self.skipWaiting()));
+
+for (const game of ['', 'games/', 'games/morskoy-boy/', 'games/zabeg/', 'games/artilleriya/', 'games/risuy/']) {
+  CORE.push(game + 'manifest.webmanifest');
+  if (game && game !== 'games/') CORE.push(game + 'index.html');
+}
+for (const name of ['java-game', 'ogon-i-voda', 'morskoy-boy', 'zabeg', 'artilleriya', 'risuy']) {
+  for (const size of [180, 192, 512]) CORE.push('games/icons/' + name + '-' + size + '.png');
+}
+const urls = new Set(CORE.map(path => new URL(path, self.registration.scope).href));
+
+self.addEventListener('install', event => {
+  // Install atomically so a broken download leaves the previous version usable.
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.addAll([...urls].map(url => new Request(url, { cache: 'reload' })));
+    await self.skipWaiting();
+  })());
 });
-self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE && k.startsWith('duo-games-')).map(k => caches.delete(k)))).catch(() => {}).then(() => self.clients.claim())); });
-function timeout(ms) { return new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms)); }
-self.addEventListener('fetch', (e) => {
-  const req = e.request;
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter(k => k.startsWith(PREFIX) && k !== CACHE).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
+self.addEventListener('fetch', event => {
+  const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
-  if (/broker|peerjs\.com|\/peerjs\/|mqtt/.test(url.href) && url.origin !== location.origin && !/unpkg\.com/.test(url.host)) return;
-  e.respondWith((async () => {
+  url.search = '';
+  url.hash = '';
+  if (!urls.has(url.href)) return;
+  event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    try {
-      const res = await Promise.race([fetch(req), timeout(url.origin === location.origin ? 4000 : 6000)]);
-      if (res && (res.ok || res.type === 'opaque')) cache.put(req, res.clone()).catch(() => {});
-      return res;
-    } catch (err) {
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
-      if (req.mode === 'navigate') { const idx = await cache.match(new URL('./', url).href) || await cache.match('index.html'); if (idx) return idx; }
-      throw err;
-    }
+    const cached = await cache.match(url.href);
+    if (cached) return cached;
+    const response = await fetch(url.href);
+    if (response.ok) await cache.put(url.href, response.clone()).catch(() => {});
+    return response;
+  })());
+});
+self.addEventListener('message', event => {
+  if (event.data !== 'offline-check' || !event.ports[0]) return;
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    const saved = new Set((await cache.keys()).map(r => r.url));
+    event.ports[0].postMessage([...urls].every(url => saved.has(url)));
   })());
 });

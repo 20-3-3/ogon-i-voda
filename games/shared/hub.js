@@ -21,7 +21,7 @@
     { id: 'risuy', url: 'risuy/', title: 'Рисуй-угадай' },
     { id: 'check', url: 'check.html', title: 'Проверка связи' },
   ];
-  const byId = {}; GAMES.forEach((g) => { g.href = new URL(g.url, SHELL).href; byId[g.id] = g; });
+  const byId = Object.create(null); GAMES.forEach((g) => { g.href = new URL(g.url, SHELL).href; byId[g.id] = g; });
   const titleOf = (v) => (byId[v] ? byId[v].title : String(v || ''));
   const $ = (id) => document.getElementById(id);
   const out = (v) => (v === undefined ? undefined : JSON.stringify(v));
@@ -476,7 +476,7 @@
   Party.on('msg', (type, d, from) => {
     if (type === '$inv') { onInvite(d, from); return; }
     const c = C; if (!c) return;
-    if (type === '$hl') { if (c.P.match && d && d.g === c.P.key) { c.P.hostLeft = c.P.match; deliver(c, 'p', 'hostLost'); } return; }
+    if (type === '$hl') { if (from === 0 && c.P.match && d && d.g === c.P.key) { c.P.hostLeft = c.P.match; deliver(c, 'p', 'hostLost'); } return; }
     if (type === '$de') { if (c.D.linked && d && d.g === c.D.key && from === c.D.slot) deliver(c, 'd', 'ev', [d.k, d.v]); return; }
     const i = type.indexOf('|'); if (i < 0) return;
     if (!c.P.optIn || type.slice(0, i) !== c.P.key) return;
@@ -550,6 +550,7 @@
       const ps = Party.players.slice().sort((a, b) => a.slot - b.slot), meId = Party.me.id;
       const head = near ? '🌐 Комната рядом' : '🌐 Комната ' + esc(Party.code);
       const line = s === 'joining' ? 'Подключаюсь к комнате…' : s === 'lost' ? (st0.hostDead ? 'Хозяин закрыл комнату. Нажми «Выйти», чтобы создать свою или войти в другую.' : 'Связь с хозяином пропала — восстанавливаю…')
+        : ps.length < 2 && near && Party.isHost ? 'Откройте «Комната и QR-код». По очереди обменяйтесь QR-кодами с каждым игроком.'
         : ps.length < 2 ? (Party.isHost ? 'Ждём остальных: пусть откроют эту страницу и введут код ' + esc(Party.code) + (near ? '' : ' (или отсканируют QR в окне комнаты)') + '.' : 'Захожу…')
         : 'Вы на связи. Открывайте любую игру и выбирайте в ней игру по сети.';
       let list = '';
@@ -592,6 +593,29 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 
-  // offline cache for the whole site (lets the games open without internet for the «Рядом» mode)
-  try { if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register(new URL('../', SHELL).href + 'sw.js', { scope: new URL('../', SHELL).href }).catch(() => {}); } catch (e) {}
+  const status = $('offlineStatus');
+  async function prepareOffline() {
+    const failed = 'Не удалось подтвердить загрузку всех игр. Откройте меню снова по HTTPS с интернетом.';
+    if (!('serviceWorker' in navigator)) { status.textContent = failed; return; }
+    const timer = setTimeout(() => { status.textContent = failed; }, 30000);
+    try {
+      const scope = new URL('../', SHELL).href;
+      await navigator.serviceWorker.register(scope + 'sw.js', { scope });
+      const reg = await navigator.serviceWorker.ready;
+      const channel = new MessageChannel();
+      channel.port1.onmessage = e => {
+        clearTimeout(timer);
+        status.textContent = e.data ? '✓ Все 5 игр доступны без интернета' : failed;
+        channel.port1.close();
+      };
+      reg.active.postMessage('offline-check', [channel.port2]);
+    } catch (e) { clearTimeout(timer); status.textContent = failed; }
+  }
+  if (status && document.querySelector('meta[name="local-room"]')) {
+    status.textContent = 'Локальная сеть · без интернета. Создайте комнату и введите её код на остальных телефонах.';
+    document.querySelector('.how').textContent = 'Все устройства должны быть подключены к одной сети. Оставьте локальный сервер запущенным до конца игры.';
+  } else if (status) {
+    navigator.serviceWorker?.addEventListener('controllerchange', prepareOffline);
+    prepareOffline();
+  }
 })();
